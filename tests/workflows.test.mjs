@@ -84,6 +84,8 @@ for (const f of ["refresh-yahoo.yml", "seo-pages.yml"]) {
     assert.match(s[0], /ready=false/);
     assert.doesNotMatch(s[0], /exit 1/);
     for (const step of s.slice(1)) assert.match(step, /if: (?:always\(\) && )?steps\.guard\.outputs\.ready == 'true'/, step.split("\n")[0]);
+    // the guard behaviour is unchanged: it only names missing secrets and ends green
+    assert.match(s[0], /ready=true/);
     assert.match(t, /cancel-in-progress: false/);
     // the leak check runs before the private repo is checked out
     const leak = s.findIndex((x) => /check-no-leaks\.mjs/.test(x));
@@ -104,7 +106,9 @@ test("refresh-yahoo.yml: data scripts, validate, KV publish + verify", () => {
   assert.match(t, /permissions:\n  contents: read\n/);
   assert.match(t, /node scripts\/build_trade_stats\.mjs 2>&1 \| node \.\.\/scripts\/redact\.mjs/);
   assert.match(t, /node scripts\/build_yahoo_rosters\.mjs 2>&1 \| node \.\.\/scripts\/redact\.mjs/);
-  const order = ["build_trade_stats", "build_yahoo_rosters", "validate.mjs", "kv-put.mjs", "kv-verify.mjs"].map((x) => t.indexOf(x));
+  const body = t.slice(t.indexOf("\njobs:"));
+  const order = ["kv-fresh.mjs", "repository: Dormedo/Trade-analyzer", "build_trade_stats", "build_yahoo_rosters", "validate.mjs", "kv-put.mjs", "kv-verify.mjs"].map((x) => body.indexOf(x));
+  assert.ok(order.every((i) => i > 0));
   assert.deepEqual([...order].sort((a, b) => a - b), order);
   assert.match(t, /KV_NAMESPACE_ID: \$\{\{ secrets\.SNAPSHOTS_KV_NAMESPACE_ID \}\}/);
   assert.match(t, /node-version: 24/);
@@ -125,4 +129,39 @@ test("seo-pages.yml: off unless DEPLOY_SEO_PAGES, Pages project 9cath2h only, ne
   assert.match(t, /wrangler@4 pages deploy dist --project-name 9cath2h --branch main/);
   assert.doesNotMatch(t, /wrangler@4 deploy|wrangler-9cath2h\.toml|pilsner/);
   assert.doesNotMatch(t, /git (commit|push)/);
+});
+
+test("refresh-yahoo.yml: daily 08:00 UTC main run + 10:00 UTC fallback, no other schedule", () => {
+  const t = read("refresh-yahoo.yml");
+  const on = topBlock(t, "on");
+  const crons = [...on.matchAll(/^\s+- cron: "([^"]+)"\s*$/gm)].map((m) => m[1]);
+  assert.deepEqual(crons, ["0 8 * * *", "0 10 * * *"]);
+  assert.match(on, /    - cron: "0 8 \* \* \*"\n    - cron: "0 10 \* \* \*"\n  workflow_dispatch:/);
+  assert.doesNotMatch(t, /11:25|23:25|"25 11|"25 23/);
+  assert.match(t, /may start scheduled runs some minutes late/);
+});
+
+test("refresh-yahoo.yml: kv-fresh runs only for the 10:00 fallback, after the guard, before the private checkout, and gates every later step", () => {
+  const t = read("refresh-yahoo.yml");
+  const s = steps(t);
+  const fresh = s.findIndex((x) => /scripts\/kv-fresh\.mjs/.test(x));
+  const priv = s.findIndex((x) => /repository: Dormedo\/Trade-analyzer/.test(x));
+  assert.ok(fresh > 0 && fresh < priv, "after the guard, before the private repo checkout");
+  assert.equal(s.filter((x) => /kv-fresh/.test(x)).length, 1, "wired exactly once");
+  const f = s[fresh];
+  assert.match(f, /id: fresh/);
+  assert.match(f, /if: steps\.guard\.outputs\.ready == 'true' && github\.event_name == 'schedule' && github\.event\.schedule == '0 10 \* \* \*'\n/);
+  assert.doesNotMatch(f, /0 8 \* \* \*/, "never for the main run");
+  assert.match(f, /::notice::fresh copy already in KV, fallback skipped/);
+  assert.match(f, /echo "skip=true" >> "\$GITHUB_OUTPUT"/);
+  assert.doesNotMatch(f, /exit 1/);
+  assert.match(f, /CLOUDFLARE_API_TOKEN: \$\{\{ secrets\.CLOUDFLARE_API_TOKEN \}\}/);
+  assert.match(f, /KV_NAMESPACE_ID: \$\{\{ secrets\.SNAPSHOTS_KV_NAMESPACE_ID \}\}/);
+  assert.doesNotMatch(f, /TRADE_ANALYZER_READ_TOKEN/);
+  for (const step of s.slice(fresh + 1)) {
+    assert.match(step, /if: (?:always\(\) && )?steps\.guard\.outputs\.ready == 'true' && steps\.fresh\.outputs\.skip != 'true'\n/, step.split("\n")[0]);
+  }
+  for (const step of s.slice(1, fresh)) assert.doesNotMatch(step, /steps\.fresh/, "steps before the check do not depend on it");
+  // kv-fresh is not used by any other workflow
+  for (const other of files.filter((x) => x !== "refresh-yahoo.yml")) assert.doesNotMatch(read(other), /kv-fresh/, other);
 });

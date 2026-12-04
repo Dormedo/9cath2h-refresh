@@ -14,16 +14,17 @@ or on a private repository's Actions minutes.
 ## Architecture
 
 ```
-schedule (11:25 + 23:25 UTC) ─► refresh-yahoo.yml
+schedule (08:00 UTC main, 10:00 UTC fallback) ─► refresh-yahoo.yml
   1. guard: all required secrets present?  no ─► warning, job ends green, nothing runs
   2. checkout this repo, Node 24, leak check (scripts/check-no-leaks.mjs)
+  2b. 10:00 UTC fallback only: scripts/kv-fresh.mjs  fresh pair in KV? yes ─► notice, job ends green, nothing else
   3. checkout the private site repo (main) into site/  (read-only token, credentials not persisted)
   4. in site/:  node scripts/build_trade_stats.mjs    (= npm run data:stats;   public Yahoo team pages)
                 node scripts/build_yahoo_rosters.mjs  (= npm run data:rosters)
      all output piped through scripts/redact.mjs (counts only)
   5. scripts/validate.mjs     fresh, complete, sane sizes, or the job fails
-  6. scripts/kv-put.mjs       PUT snap:trade_stats, then snap:yahoo_rosters  (TTL 23 h)
-  7. scripts/kv-verify.mjs    read both keys back, compare size + fetched_at
+  6. scripts/kv-put.mjs       PUT snap:trade_stats, then snap:yahoo_rosters  (expires fetched_at + 23 h 50 min)
+  7. scripts/kv-verify.mjs    read both keys back, compare size + fetched_at, check the stored expiration
   8. rm -rf site
                     │
                     ▼
@@ -35,12 +36,35 @@ Cloudflare Workers KV (namespace bound as SNAPSHOTS on the site's API worker) �
 - The site's `package.json` is checked on every run: if `data:stats` / `data:rosters` no longer run the two scripts
   above, the job stops with an error instead of running something else.
 
+### Schedule
+
+| workflow | when (UTC) | what |
+|----------|------------|------|
+| `refresh-yahoo.yml` | `0 8 * * *` = 08:00 UTC (09:00 CET, 10:00 CEST) | main run, after the night's NBA games are final; always does the work |
+| `refresh-yahoo.yml` | `0 10 * * *` = 10:00 UTC | fallback: does the work only if KV has no fresh pair (the main run failed) |
+| `refresh-yahoo.yml` | manual (Run workflow) | always does the work |
+| `keepalive.yml` | `17 4 1,16 * *` (1st and 16th, 04:17) | unchanged, see below |
+| `seo-pages.yml` | `40 11 * * 1` (Monday 11:40) | optional, off by default |
+
+GitHub may start scheduled runs some minutes late (more at busy times such as the top of the hour); the times
+above are the earliest start.
+
+**How the fallback works:** only for the `0 10 * * *` schedule (`github.event.schedule`), right after the secrets
+guard and before the private repo is checked out, `scripts/kv-fresh.mjs` reads the KV **metadata** of both keys
+(`GET …/metadata/snap:trade_stats` and `…/metadata/snap:yahoo_rosters`; the values are never downloaded). If both
+`fetched_at` exist, are identical, are not more than 5 minutes in the future and are younger than 6 h
+(`--max-age-min 360`), it writes `fresh=true`; the step then sets `skip=true`, logs the notice
+"fresh copy already in KV, fallback skipped" and every later step is skipped, so the run ends green. Any error
+(404, 5xx, network, unreadable metadata, mismatched pair) counts as not fresh, so the fallback then does the full
+refresh. Its log is one line with the two ages in minutes (or the HTTP status / "network error"), nothing else.
+The 08:00 run and manual runs never call it.
+
 ### KV contract
 
 | key                  | value                                     | metadata                       | TTL              |
 |----------------------|-------------------------------------------|--------------------------------|------------------|
-| `snap:trade_stats`   | raw JSON text of `public/trade_stats.json`   | `{"fetched_at": "<ISO>"}` | 82800 s (23 h) |
-| `snap:yahoo_rosters` | raw JSON text of `public/yahoo_rosters.json` | `{"fetched_at": "<ISO>"}` | 82800 s (23 h) |
+| `snap:trade_stats`   | raw JSON text of `public/trade_stats.json`   | `{"fetched_at": "<ISO>"}` | ≤ 85800 s (23 h 50 min) after `fetched_at` |
+| `snap:yahoo_rosters` | raw JSON text of `public/yahoo_rosters.json` | `{"fetched_at": "<ISO>"}` | ≤ 85800 s (23 h 50 min) after `fetched_at` |
 
 `metadata.fetched_at` is identical to `fetched_at` inside the JSON, and identical for both keys of one run.
 The value is sent as a binary multipart part, so it is stored byte-for-byte.
@@ -52,9 +76,27 @@ trade_stats is already stored. If the trade_stats write fails, the rosters are n
 KV's normal edge propagation, up to about a minute) or, if the second write fails after all retries, until the next
 run. The site can detect a mismatch by comparing the two `fetched_at` values.
 
-**24-hour rule:** Yahoo data must not be kept longer than 24 h. Each copy expires from KV after 23 h. Two runs a day
-(the 23:25 run doubles as the retry for the 11:25 run) keep a fresh copy in KV; if both fail, the old copy simply
-expires and the site falls back to live data.
+**24-hour rule and TTL:** Yahoo data (cached copies) must be replaced within 24 h. The contract with the site is one
+number, 85800 s = 23 h 50 min (`TTL` in `scripts/kv-put.mjs`, `SNAPSHOT_MAX_AGE_S` in the site's
+`worker/lib/snapshots.mjs`), always measured from `fetched_at` (set when the build starts, before any page is fetched):
+
+- **Stored:** KV counts `expiration_ttl` from the PUT, so `kv-put.mjs` sends `85800 − seconds since fetched_at`
+  (never more than 85800, at least 60, else nothing is written). The copy is deleted by Cloudflare no later than
+  `fetched_at + 23 h 50 min`; `kv-verify.mjs` checks the stored expiration after every write.
+- **Served:** the site serves a KV copy only while its `metadata.fetched_at` is at most 23 h 50 min old (checked on
+  every request in the worker and again in the Pages middleware), whatever the TTL. Responses carry
+  `Cache-Control: public, max-age=0, must-revalidate` and an ETag built from `fetched_at`, so browsers revalidate each
+  time and an old ETag never gets a `304` once the copy is too old; the service worker does not cache these files.
+- **The short daily gap:** one run a day replaces the copy about 24 h after the previous one, but the old copy stops
+  being served at 23 h 50 min. So every day there is a gap of about 10 minutes + GitHub's cron delay (the difference
+  between yesterday's and today's start delay) + the build time (a few minutes), around 08:00 UTC, before the new copy
+  is in KV (plus up to ~1 min of KV / worker caching). During the gap `/trade_stats.json` and `/yahoo_rosters.json`
+  answer with the file shipped in the site's last deploy, which is older still, so it is served **stripped of all
+  Yahoo player rows** (same JSON shape, `"expired": true`: `trade_stats` with `teams: {}`, `yahoo_rosters` with every
+  `roster: []`, league/team names kept); the page then uses live data where it can. Exactly the same happens if both
+  daily runs fail, until the next successful run.
+- The gap is the price of a single daily run with a hard < 24 h limit; it cannot be closed without a second run
+  before the copy ages out (e.g. a run before 07:50 UTC).
 
 ## Files
 
@@ -67,7 +109,8 @@ expires and the site falls back to live data.
 | `scripts/redact.mjs` | log filter: passes only known count lines; strips URLs, ids, emails, token-like strings |
 | `scripts/validate.mjs` | checks the snapshot pair before publishing |
 | `scripts/kv-put.mjs` | publishes to Workers KV (REST API), `--dry-run` without network |
-| `scripts/kv-verify.mjs` | reads the keys back and compares |
+| `scripts/kv-verify.mjs` | reads the keys back and compares; checks the stored expiration (≤ `fetched_at` + 23 h 50 min) |
+| `scripts/kv-fresh.mjs` | fallback only: is a fresh pair already in KV? (metadata only, prints `fresh=true/false`) |
 | `scripts/check-no-leaks.mjs` | fails on tokens, emails, Yahoo ids, data files, site folders, files > 200 KB |
 | `tests/` | `node --test` suite (fixtures are generated at run time) |
 | `.keepalive` | one-line date file written by the keepalive workflow |
@@ -121,7 +164,8 @@ Workflows triggered by pull requests from forks never receive secrets (`checks.y
 - The **Refresh Yahoo snapshot** run is green and its log shows lines like `teams N of N fails 0 bytes …`,
   `rosters updated N kept 0`, `validate: OK`, `kv-put: … OK`, `kv-verify: OK`.
 - Cloudflare dashboard → Workers KV → the namespace → keys `snap:trade_stats` and `snap:yahoo_rosters` exist with an
-  expiration about 23 h ahead and metadata `fetched_at` from the run.
+  expiration at most 23 h 50 min after the run's `fetched_at` and metadata `fetched_at` from the run.
+- A 10:00 UTC run after a successful 08:00 run is green with the notice "fresh copy already in KV, fallback skipped".
 - The site shows the snapshot's date / uses the fresh copy.
 - Locally: `npm test`, `npm run check`, and `npm run validate:dryrun` (needs a `site/public` folder with the two
   files; it validates and prints sizes without any network).
@@ -133,13 +177,15 @@ Workflows triggered by pull requests from forks never receive secrets (`checks.y
 - **Yahoo fetch / build fails, data incomplete or stale:** the job fails (red) before anything is written to KV.
 - **KV write or read-back fails:** the job fails (red). Cloudflare errors are shown as code + sanitised message only.
 - GitHub sends a failure email for failed scheduled runs to the account that last changed the workflow's schedule.
-- Whatever happens, the last good copy expires from KV after 23 h, so stale Yahoo data is never served past 24 h.
+- Whatever happens, the last good copy expires from KV at most 23 h 50 min after its `fetched_at` and the site stops
+  serving it at that age, so Yahoo data is never served or stored 24 h after it was fetched.
+- **Main run fails:** the 10:00 UTC fallback finds no fresh pair and does the full refresh.
 - To stop the refresh: Actions → Refresh Yahoo snapshot → "…" → Disable workflow (or delete a secret).
 
 ## Why the keepalive exists
 
 GitHub automatically disables scheduled workflows in **public** repositories after 60 days without repository
-activity. This repository rarely changes, so the daily refresh would silently stop. `keepalive.yml` runs on the 1st
+activity. This repository rarely changes, so the daily refresh (08:00 + 10:00 UTC) would silently stop. `keepalive.yml` runs on the 1st
 and 16th of every month, writes the current UTC date to `.keepalive` and, if it changed, commits it to `main` as
 `github-actions[bot]` (`chore: keepalive`) using the workflow's own `GITHUB_TOKEN` (`contents: write`). It then
 calls the "enable workflow" API for `refresh-yahoo.yml` (`actions: write`) as a belt-and-braces re-enable; a failure

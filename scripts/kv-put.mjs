@@ -6,9 +6,15 @@
 //
 // Env: CLOUDFLARE_API_TOKEN (Account > Workers KV Storage > Edit), CLOUDFLARE_ACCOUNT_ID, KV_NAMESPACE_ID.
 // Request per key:
-//   PUT https://api.cloudflare.com/client/v4/accounts/{account}/storage/kv/namespaces/{ns}/values/{key}?expiration_ttl=82800
+//   PUT https://api.cloudflare.com/client/v4/accounts/{account}/storage/kv/namespaces/{ns}/values/{key}?expiration_ttl=<n>
 //   multipart/form-data: value = raw JSON text, metadata = {"fetched_at": "<fetched_at from inside the JSON>"}
 //   Authorization header only; the token is never logged.
+//
+// TTL contract (the site's SNAPSHOT_MAX_AGE_S): a Yahoo copy may live at most 85800 s = 23 h 50 min after its
+// fetched_at, always < 24 h (Yahoo: cached copies must be replaced within 24 h). KV counts expiration_ttl from the
+// PUT, not from fetched_at, so each PUT sends n = 85800 - (seconds since fetched_at) (ttlFor), never more than 85800
+// and never less than KV's 60 s minimum (then nothing is written). The site serves a copy only while its
+// metadata.fetched_at is <= 23 h 50 min old, independent of the TTL.
 //
 // Write order: snap:trade_stats FIRST, then snap:yahoo_rosters.
 //   - build_yahoo_rosters.mjs derives the rosters from trade_stats and copies its fetched_at, so the pair is
@@ -18,7 +24,8 @@
 //   - If the trade_stats write fails, the rosters are NOT written, so the old (consistent) pair stays.
 //   - The two writes happen within seconds; a mismatched pair can only be visible for that window
 //     (plus KV's normal edge propagation delay, up to ~60 s) or, if the second write fails after all
-//     retries, until the next run / until the old value's 23 h TTL ends. Either way the job fails visibly.
+//     retries, until the next run / until the old value expires (fetched_at + 23 h 50 min). Either way the job
+//     fails visibly.
 // Output: key, byte size, OK/FAIL and Cloudflare's sanitised error code/message only.
 import fs from "node:fs";
 import path from "node:path";
@@ -27,7 +34,15 @@ import { sanitize } from "./redact.mjs";
 import { validateSnapshots, argValue, readPair } from "./validate.mjs";
 
 export const API = "https://api.cloudflare.com/client/v4";
-export const TTL = 82800; // 23 h
+export const TTL = 85800; // 23 h 50 min: the maximum expiration_ttl = the site's SNAPSHOT_MAX_AGE_S (< 86400)
+export const MIN_TTL = 60; // Cloudflare KV minimum
+
+/** Seconds the copy may still live: until fetched_at + TTL, capped at TTL. 0 when fetched_at does not parse. */
+export function ttlFor(fetchedAt, now = Date.now()) {
+  const t = Date.parse(fetchedAt);
+  if (!Number.isFinite(t)) return 0;
+  return Math.min(TTL, Math.floor((t + TTL * 1000 - now) / 1000));
+}
 export const KEYS = [
   { key: "snap:trade_stats", file: "trade_stats.json" },
   { key: "snap:yahoo_rosters", file: "yahoo_rosters.json" },
@@ -77,8 +92,9 @@ export async function withRetries(attempt, { retries = 3, baseMs = 1000, sleep =
 }
 
 /** PUT one value. Returns { ok, status, error } (error is sanitised). */
-export async function putValue({ accountId, namespaceId, token, key, value, metadata, fetchImpl = fetch, sleep, retries = 3, baseMs }) {
-  const url = `${valueUrl({ accountId, namespaceId, key })}?expiration_ttl=${TTL}`;
+export async function putValue({ accountId, namespaceId, token, key, value, metadata, ttl = TTL, fetchImpl = fetch, sleep, retries = 3, baseMs }) {
+  if (!Number.isInteger(ttl) || ttl < MIN_TTL || ttl > TTL) return { ok: false, status: 0, error: `expiration_ttl ${ttl} outside [${MIN_TTL}, ${TTL}]` };
+  const url = `${valueUrl({ accountId, namespaceId, key })}?expiration_ttl=${ttl}`;
   let res;
   try {
     res = await withRetries(
@@ -115,7 +131,7 @@ export function readEnv(env = process.env) {
   return { cfg: out, missing };
 }
 
-export async function main(argv, { env = process.env, fetchImpl = fetch, sleep, log = console.log } = {}) {
+export async function main(argv, { env = process.env, fetchImpl = fetch, sleep, log = console.log, now = () => Date.now() } = {}) {
   const dir = argValue(argv, "--dir", "site/public");
   const dry = argv.includes("--dry-run");
   let pair;
@@ -125,7 +141,7 @@ export async function main(argv, { env = process.env, fetchImpl = fetch, sleep, 
     log("kv-put: FAIL (input files missing)");
     return 1;
   }
-  const v = validateSnapshots({ ...pair, maxAgeMin: Number(argValue(argv, "--max-age-min", dry ? "1e12" : "30")) });
+  const v = validateSnapshots({ ...pair, now: now(), maxAgeMin: Number(argValue(argv, "--max-age-min", dry ? "1e12" : "30")) });
   if (!v.ok) {
     for (const e of v.errors) log(`error: ${e}`);
     log("kv-put: FAIL (validation)");
@@ -140,7 +156,7 @@ export async function main(argv, { env = process.env, fetchImpl = fetch, sleep, 
     return 1;
   }
   if (dry) {
-    for (const it of items) log(`dry-run: would PUT ${it.key} bytes ${it.bytes} metadata.fetched_at <set> expiration_ttl ${TTL}`);
+    for (const it of items) log(`dry-run: would PUT ${it.key} bytes ${it.bytes} metadata.fetched_at <set> expiration_ttl <= ${TTL}`);
     log("kv-put: DRY-RUN OK (no network)");
     return 0;
   }
@@ -150,12 +166,18 @@ export async function main(argv, { env = process.env, fetchImpl = fetch, sleep, 
     return 1;
   }
   for (const it of items) {
-    const r = await putValue({ ...cfg, key: it.key, value: it.value, metadata: it.metadata, fetchImpl, sleep });
+    // computed right before each PUT, so the copy never outlives fetched_at + 23 h 50 min
+    const ttl = ttlFor(it.metadata.fetched_at, now());
+    if (ttl < MIN_TTL) {
+      log(`kv-put: ${it.key} FAIL (fetched_at too old for a ${MIN_TTL} s TTL)`);
+      return 1;
+    }
+    const r = await putValue({ ...cfg, key: it.key, value: it.value, metadata: it.metadata, ttl, fetchImpl, sleep });
     if (!r.ok) {
       log(`kv-put: ${it.key} FAIL status ${r.status} ${r.error}`);
       return 1;
     }
-    log(`kv-put: ${it.key} OK bytes ${it.bytes}`);
+    log(`kv-put: ${it.key} OK bytes ${it.bytes} expiration_ttl ${ttl}`);
   }
   log("kv-put: OK");
   return 0;
