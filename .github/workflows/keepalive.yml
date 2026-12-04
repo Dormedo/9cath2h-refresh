@@ -1,0 +1,55 @@
+# GitHub disables scheduled workflows in public repositories after 60 days without repository activity.
+# This commits a one-line date file twice a month so the daily refresh is never silently switched off,
+# and re-enables refresh-yahoo.yml in case it was disabled anyway. See README.md.
+name: Keepalive
+
+on:
+  schedule:
+    - cron: "17 4 1,16 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write   # commit + push .keepalive to main
+  actions: write    # PUT .../actions/workflows/refresh-yahoo.yml/enable
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  keepalive:
+    if: github.repository == 'Dormedo/9cath2h-refresh'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Update .keepalive and push
+        run: |
+          date -u +%Y-%m-%d > .keepalive
+          if git ls-files --error-unmatch .keepalive >/dev/null 2>&1 && git diff --quiet -- .keepalive; then
+            echo "keepalive: unchanged"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .keepalive
+          git commit -m "chore: keepalive"
+          git push origin HEAD:main
+          echo "keepalive: pushed"
+
+      - name: Re-enable the refresh workflow (belt and braces)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh api -X PUT "repos/$GH_REPO/actions/workflows/refresh-yahoo.yml/enable" >/dev/null 2>&1 \
+            && echo "refresh-yahoo.yml: enabled" \
+            || echo "::warning::could not re-enable refresh-yahoo.yml (ignored)"

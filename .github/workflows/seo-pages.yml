@@ -1,0 +1,150 @@
+# OPTIONAL and OFF by default. Regenerates the baked static SEO pages of 9cath2h.com (rankings, last night, ...)
+# from the site repo's main and deploys ONLY the Cloudflare Pages project "9cath2h" (never the worker, never any
+# other project). Nothing is committed to any repo. Runs only when the repository variable DEPLOY_SEO_PAGES is
+# 'true' AND the secrets TRADE_ANALYZER_READ_TOKEN, CLOUDFLARE_PAGES_TOKEN and CLOUDFLARE_ACCOUNT_ID exist.
+# Build steps mirror the Pages part of the site's scripts/deploy-local.ps1 / deploy-9cath2h.yml. See README.md.
+name: SEO pages (optional)
+
+on:
+  schedule:
+    - cron: "40 11 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: seo-pages
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  seo-pages:
+    if: github.repository == 'Dormedo/9cath2h-refresh' && vars.DEPLOY_SEO_PAGES == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check required secrets
+        id: guard
+        env:
+          TRADE_ANALYZER_READ_TOKEN: ${{ secrets.TRADE_ANALYZER_READ_TOKEN }}
+          CLOUDFLARE_PAGES_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          missing=""
+          for name in TRADE_ANALYZER_READ_TOKEN CLOUDFLARE_PAGES_TOKEN CLOUDFLARE_ACCOUNT_ID; do
+            if [ -z "${!name:-}" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::warning::SEO pages skipped: missing repository secret(s):$missing (see README.md)."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout this repo
+        if: steps.guard.outputs.ready == 'true'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        if: steps.guard.outputs.ready == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Leak check (this repo)
+        if: steps.guard.outputs.ready == 'true'
+        run: node scripts/check-no-leaks.mjs
+
+      - name: Checkout the site repo (read-only, into site/)
+        if: steps.guard.outputs.ready == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: Dormedo/Trade-analyzer
+          ref: main
+          path: site
+          token: ${{ secrets.TRADE_ANALYZER_READ_TOKEN }}
+          persist-credentials: false
+
+      - name: Install (npm ci)
+        if: steps.guard.outputs.ready == 'true'
+        working-directory: site
+        run: |
+          set -o pipefail
+          npm ci --no-audit --no-fund 2>&1 | node ../scripts/redact.mjs
+
+      # = npm run seo:players
+      - name: Refresh the player snapshot
+        if: steps.guard.outputs.ready == 'true'
+        working-directory: site
+        run: |
+          set -o pipefail
+          npm run --silent seo:players 2>&1 | node ../scripts/redact.mjs
+
+      # = npm run seo:lastnight; may fail like in the site's own workflow (the shipped snapshot stays)
+      - name: Refresh last night's box scores
+        if: steps.guard.outputs.ready == 'true'
+        continue-on-error: true
+        working-directory: site
+        run: |
+          set -o pipefail
+          if ! npm run --silent seo:lastnight 2>&1 | node ../scripts/redact.mjs; then
+            git checkout -- public/assets/data/last_night.json
+            exit 1
+          fi
+
+      # = npm run seo:pages
+      - name: Rebuild SEO pages
+        if: steps.guard.outputs.ready == 'true'
+        working-directory: site
+        run: |
+          set -o pipefail
+          npm run --silent seo:pages 2>&1 | node ../scripts/redact.mjs
+
+      - name: Site tests (npm test)
+        if: steps.guard.outputs.ready == 'true'
+        working-directory: site
+        run: |
+          set -o pipefail
+          npm test 2>&1 | node ../scripts/redact.mjs
+
+      # Same build as deploy-local.ps1 step 6 / deploy-9cath2h.yml: copy public/ to dist/, build the English site,
+      # minify the app scripts (except qrgen.js).
+      - name: Build dist/
+        if: steps.guard.outputs.ready == 'true'
+        working-directory: site
+        run: |
+          set -o pipefail
+          rm -rf dist && cp -r public dist
+          node scripts/i18n/build-en.mjs dist --wire-hr 2>&1 | node ../scripts/redact.mjs
+          n=0
+          for f in dist/assets/*.js dist/en/assets/*.js; do
+            [ -f "$f" ] || continue
+            case "$f" in */qrgen.js) continue;; esac
+            npx --yes terser@5 "$f" -c -m --comments false -o "$f.min" 2>&1 | node ../scripts/redact.mjs
+            mv "$f.min" "$f"
+            n=$((n+1))
+          done
+          echo "minified $n files"
+
+      # Same as deploy-local.ps1 step 7. Run from site/ so wrangler also bundles site/functions/ (Pages Functions).
+      # Pages project 9cath2h only; the 9cath2h-api worker is NOT deployed here.
+      - name: Deploy Pages project 9cath2h (branch main)
+        if: steps.guard.outputs.ready == 'true'
+        working-directory: site
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -o pipefail
+          npx --yes wrangler@4 pages deploy dist --project-name 9cath2h --branch main --commit-dirty=true 2>&1 | node ../scripts/redact.mjs
+          echo "pages deploy: OK"
+
+      - name: Remove the site checkout
+        if: always() && steps.guard.outputs.ready == 'true'
+        run: rm -rf site
