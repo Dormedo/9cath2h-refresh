@@ -1,7 +1,8 @@
 # 9cath2h-refresh
 
 A small, public runner that refreshes the daily Yahoo snapshot data of [9cath2h.com](https://9cath2h.com) on GitHub
-Actions and publishes it to Cloudflare Workers KV.
+Actions and publishes it to Cloudflare Workers KV. Every 15 minutes it also rebuilds the site's "Starter OUT" splits
+(`starters-out.yml`, see below; no Yahoo data).
 
 **This repository contains no site source code and no data.** The site's code lives in a private repository; the
 workflows here check it out at run time (read-only, into a temporary `site/` folder on the runner), run its existing
@@ -106,6 +107,8 @@ number, 85800 s = 23 h 50 min (`TTL` in `scripts/kv-put.mjs`, `SNAPSHOT_MAX_AGE_
 | `.github/workflows/keepalive.yml` | keeps the schedule alive (see below) |
 | `.github/workflows/checks.yml` | tests + leak check on pull requests / manual runs; no secrets |
 | `.github/workflows/seo-pages.yml` | optional, off by default (see below) |
+| `.github/workflows/starters-out.yml` | every 15 min: "Starter OUT" splits -> KV `snap:without_splits` (see below) |
+| `scripts/kv-put-splits.mjs` | validates the splits doc, compares its content hash with the KV metadata, PUTs only when changed |
 | `scripts/redact.mjs` | log filter: passes only known count lines; strips URLs, ids, emails, token-like strings |
 | `scripts/validate.mjs` | checks the snapshot pair before publishing |
 | `scripts/kv-put.mjs` | publishes to Workers KV (REST API), `--dry-run` without network |
@@ -188,8 +191,36 @@ GitHub automatically disables scheduled workflows in **public** repositories aft
 activity. This repository rarely changes, so the daily refresh (08:00 + 10:00 UTC) would silently stop. `keepalive.yml` runs on the 1st
 and 16th of every month, writes the current UTC date to `.keepalive` and, if it changed, commits it to `main` as
 `github-actions[bot]` (`chore: keepalive`) using the workflow's own `GITHUB_TOKEN` (`contents: write`). It then
-calls the "enable workflow" API for `refresh-yahoo.yml` (`actions: write`) as a belt-and-braces re-enable; a failure
-of that call is ignored.
+calls the "enable workflow" API for `refresh-yahoo.yml` and `starters-out.yml` (`actions: write`) as a
+belt-and-braces re-enable; a failure of that call is ignored.
+
+## "Starter OUT" splits every 15 minutes (`starters-out.yml`)
+
+The site's "Starter OUT" page (`/en/starters-out`, `/starteri-van`) shows tonight's OUT / Doubtful starters and the
+teammates who get their minutes, from this season's box scores. Computing those with / without splits does not fit
+the site worker's free CPU limit, so this job does it. No Yahoo data is involved.
+
+```
+every 15 min (*/15 * * * *) + manual ─► starters-out.yml   (concurrency group: never two runs at once; 10 min timeout)
+  1. guard (same four secrets as the Yahoo refresh)  2. checkout this repo, Node 24, leak check
+  3. checkout the private site repo (main) into site/  (no npm ci; if it has no scripts/build_without_splits.mjs yet:
+     green notice, nothing else)
+  4. in site/: node scripts/build_without_splits.mjs --out $RUNNER_TEMP/without-splits.json | scripts/redact.mjs
+     (public data only: the site's own JSON files + ESPN box scores and injury statuses; one count line in the log;
+     refuses on too few starters / nights, then nothing is published)
+  5. scripts/kv-put-splits.mjs: validate, read the KV metadata of snap:without_splits (never the value),
+     PUT only when the content hash changed or the KV copy is older than 60 min
+  6. rm -rf site and the temp file
+```
+
+- KV: key `snap:without_splits`, value = the raw JSON doc, metadata `{"fetched_at", "hash"}`, expiration 3 days. The
+  site serves it at `/data/without-splits.json` while it is newer than the deployed file and at most 3 days old
+  (contract: the site's `worker/lib/snapshots.mjs`, "external non-Yahoo writer contract").
+- KV writes: at most one per run (~96 a day), usually far fewer (only on a change or hourly); KV Free allows 1000 a day.
+- If the Cloudflare token is not allowed to write the namespace the run fails with `auth error` (status 401/403);
+  the site keeps serving its deployed file.
+- To stop it: disable the workflow. To roll back the data: delete the KV key `snap:without_splits` (the site then
+  serves its deployed file and its static page).
 
 ## Optional: SEO pages (`seo-pages.yml`, off by default)
 

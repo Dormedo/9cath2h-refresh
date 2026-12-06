@@ -39,6 +39,9 @@ const ALLOW = [
   /^teams \d+ of \d+ fails \d+ bytes \d+$/,
   /^rosters updated \d+ kept \d+$/,
   /^no team updated; leaving yahoo_rosters\.json untouched$/,
+  // site scripts/build_without_splits.mjs (starters-out.yml): counts and dates only, or a fixed refusal reason
+  /^without-splits: starters \d+ nights \d+ missing \d+ espn \d+ through (?:\d{4}-\d{2}-\d{2}|null) slate \d{4}-\d{2}-\d{2} out \d+ doubtful \d+ status (?:live|snapshot)$/,
+  /^without-splits: FAIL [A-Za-z0-9 ().,:-]{1,80}$/,
   // node --test summaries (tap "# pass 12" or spec "ℹ pass 12")
   /^[#ℹ] (?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms) [\d.]+$/,
 ];
