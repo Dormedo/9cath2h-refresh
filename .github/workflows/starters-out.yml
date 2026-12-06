@@ -1,0 +1,113 @@
+# Rebuilds the "Starter OUT" with / without splits of 9cath2h.com (/data/without-splits.json) every 15 minutes and
+# publishes them to Cloudflare Workers KV (key snap:without_splits) when they changed. The site serves the newer of
+# that copy and its deployed file and renders /en/starters-out and /starteri-van live from it, so the page has last
+# night's box scores soon after the games end and re-checks ESPN's injury statuses (OUT, DOUBTFUL, ...) during the day.
+# No Yahoo data. Nothing is committed anywhere, nothing is uploaded as an artifact or cache. See README.md.
+#
+# Schedule: every 15 min (GitHub may start scheduled runs some minutes late, or skip some at busy times). Each run
+# builds in ~5-30 s. The KV write happens only when the content hash differs from the stored copy (or that copy is
+# older than 60 min): at most ~96 writes a day, far under the KV Free limit (1000 a day).
+# Until the site's main has scripts/build_without_splits.mjs the run ends green with a notice and does nothing.
+name: Starter OUT splits
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: starters-out
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  splits:
+    if: github.repository == 'Dormedo/9cath2h-refresh'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Without all secrets the job does nothing and ends green with a warning naming the missing secrets.
+      - name: Check required secrets
+        id: guard
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SNAPSHOTS_KV_NAMESPACE_ID: ${{ secrets.SNAPSHOTS_KV_NAMESPACE_ID }}
+          TRADE_ANALYZER_READ_TOKEN: ${{ secrets.TRADE_ANALYZER_READ_TOKEN }}
+        run: |
+          missing=""
+          for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID SNAPSHOTS_KV_NAMESPACE_ID TRADE_ANALYZER_READ_TOKEN; do
+            if [ -z "${!name:-}" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::warning::Starter OUT splits skipped: missing repository secret(s):$missing (see README.md, one-time setup)."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout this repo
+        if: steps.guard.outputs.ready == 'true'
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        if: steps.guard.outputs.ready == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      # Runs before anything from the private repo is on disk.
+      - name: Leak check (this repo)
+        if: steps.guard.outputs.ready == 'true'
+        run: node scripts/check-no-leaks.mjs
+
+      - name: Checkout the site repo (read-only, into site/)
+        if: steps.guard.outputs.ready == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: Dormedo/Trade-analyzer
+          ref: main
+          path: site
+          token: ${{ secrets.TRADE_ANALYZER_READ_TOKEN }}
+          persist-credentials: false
+
+      # The builder only uses Node built-ins, so no `npm ci` is needed. Not on the site's main yet -> green notice.
+      - name: Check the site has the splits builder
+        id: has
+        if: steps.guard.outputs.ready == 'true'
+        run: |
+          if [ -f site/scripts/build_without_splits.mjs ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::site main has no scripts/build_without_splits.mjs yet; nothing to do"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Live site + ESPN, public data only. Output is filtered: counts only. Refuses (exit 1) on too few starters/nights.
+      - name: Build without-splits.json
+        if: steps.guard.outputs.ready == 'true' && steps.has.outputs.ok == 'true'
+        working-directory: site
+        run: |
+          set -o pipefail
+          node scripts/build_without_splits.mjs --out "$RUNNER_TEMP/without-splits.json" 2>&1 | node ../scripts/redact.mjs
+
+      # Validates, compares the content hash with the KV metadata and PUTs only when it changed.
+      - name: Publish to Workers KV (only when changed)
+        if: steps.guard.outputs.ready == 'true' && steps.has.outputs.ok == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          KV_NAMESPACE_ID: ${{ secrets.SNAPSHOTS_KV_NAMESPACE_ID }}
+        run: node scripts/kv-put-splits.mjs --file "$RUNNER_TEMP/without-splits.json"
+
+      - name: Remove the site checkout
+        if: always() && steps.guard.outputs.ready == 'true'
+        run: rm -rf site "$RUNNER_TEMP/without-splits.json"

@@ -9,7 +9,7 @@ const dir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", ".g
 const files = fs.readdirSync(dir).filter((f) => /\.ya?ml$/.test(f)).sort();
 const read = (f) => fs.readFileSync(path.join(dir, f), "utf8");
 const REPO_GUARD = "if: github.repository == 'Dormedo/9cath2h-refresh'";
-const SCHEDULED = ["keepalive.yml", "refresh-yahoo.yml", "seo-pages.yml"];
+const SCHEDULED = ["keepalive.yml", "refresh-yahoo.yml", "seo-pages.yml", "starters-out.yml"];
 const SECRET_NAMES = ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "SNAPSHOTS_KV_NAMESPACE_ID", "TRADE_ANALYZER_READ_TOKEN", "CLOUDFLARE_PAGES_TOKEN"];
 
 function topBlock(text, key) {
@@ -26,7 +26,7 @@ function steps(text) {
 }
 
 test("expected workflow set", () => {
-  assert.deepEqual(files, ["checks.yml", "keepalive.yml", "refresh-yahoo.yml", "seo-pages.yml"]);
+  assert.deepEqual(files, ["checks.yml", "keepalive.yml", "refresh-yahoo.yml", "seo-pages.yml", "starters-out.yml"]);
 });
 
 for (const f of files) {
@@ -75,7 +75,7 @@ for (const f of SCHEDULED) {
   });
 }
 
-for (const f of ["refresh-yahoo.yml", "seo-pages.yml"]) {
+for (const f of ["refresh-yahoo.yml", "seo-pages.yml", "starters-out.yml"]) {
   test(`${f}: missing-secret guard runs first and gates every later step`, () => {
     const t = read(f);
     const s = steps(t);
@@ -120,6 +120,7 @@ test("keepalive.yml: commits .keepalive and re-enables refresh", () => {
   assert.match(t, /chore: keepalive/);
   assert.match(t, /github-actions\[bot\]/);
   assert.match(t, /actions\/workflows\/refresh-yahoo\.yml\/enable/);
+  assert.match(t, /actions\/workflows\/starters-out\.yml\/enable/);
   assert.match(t, /git push origin HEAD:main/);
 });
 
@@ -164,4 +165,31 @@ test("refresh-yahoo.yml: kv-fresh runs only for the 10:00 fallback, after the gu
   for (const step of s.slice(1, fresh)) assert.doesNotMatch(step, /steps\.fresh/, "steps before the check do not depend on it");
   // kv-fresh is not used by any other workflow
   for (const other of files.filter((x) => x !== "refresh-yahoo.yml")) assert.doesNotMatch(read(other), /kv-fresh/, other);
+});
+
+test("starters-out.yml: every 15 min, no overlap, 10 min timeout, builder through redact, KV publish only when changed", () => {
+  const t = read("starters-out.yml");
+  const on = topBlock(t, "on");
+  const crons = [...on.matchAll(/^\s+- cron: "([^"]+)"\s*$/gm)].map((m) => m[1]);
+  assert.deepEqual(crons, ["*/15 * * * *"]);
+  assert.match(on, /workflow_dispatch:/);
+  assert.match(t, /permissions:\n  contents: read\n/);
+  assert.match(t, /concurrency:\n  group: starters-out\n  cancel-in-progress: false\n/);
+  assert.match(t, /timeout-minutes: 10\n/);
+  assert.match(t, /node-version: 24/);
+  assert.match(t, /node scripts\/build_without_splits\.mjs --out "\$RUNNER_TEMP\/without-splits\.json" 2>&1 \| node \.\.\/scripts\/redact\.mjs/);
+  assert.match(t, /node scripts\/kv-put-splits\.mjs --file "\$RUNNER_TEMP\/without-splits\.json"/);
+  assert.match(t, /KV_NAMESPACE_ID: \$\{\{ secrets\.SNAPSHOTS_KV_NAMESPACE_ID \}\}/);
+  const body = t.slice(t.indexOf("\njobs:"));
+  const order = ["check-no-leaks", "repository: Dormedo/Trade-analyzer", "build_without_splits", "kv-put-splits", "rm -rf site"].map((x) => body.indexOf(x));
+  assert.ok(order.every((i) => i > 0));
+  assert.deepEqual([...order].sort((a, b) => a - b), order);
+  // the Yahoo scripts and the Pages deploy are not part of it; the Yahoo workflow does not run the splits
+  assert.doesNotMatch(t, /build_trade_stats|build_yahoo_rosters|kv-put\.mjs|kv-verify|kv-fresh|wrangler/);
+  assert.doesNotMatch(read("refresh-yahoo.yml"), /without_splits|without-splits|kv-put-splits/);
+  // the builder step runs only when the site has it (green notice otherwise)
+  const s = steps(t);
+  const build = s.find((x) => /build_without_splits\.mjs --out/.test(x));
+  assert.match(build, /if: steps\.guard\.outputs\.ready == 'true' && steps\.has\.outputs\.ok == 'true'\n/);
+  assert.match(t, /::notice::site main has no scripts\/build_without_splits\.mjs yet/);
 });

@@ -1,6 +1,6 @@
 # GitHub disables scheduled workflows in public repositories after 60 days without repository activity.
 # This commits a one-line date file twice a month so the daily refresh is never silently switched off,
-# and re-enables refresh-yahoo.yml in case it was disabled anyway. See README.md.
+# and re-enables refresh-yahoo.yml and starters-out.yml in case they were disabled anyway. See README.md.
 name: Keepalive
 
 on:
@@ -10,7 +10,7 @@ on:
 
 permissions:
   contents: write   # commit + push .keepalive to main
-  actions: write    # PUT .../actions/workflows/refresh-yahoo.yml/enable
+  actions: write    # PUT .../actions/workflows/{refresh-yahoo,starters-out}.yml/enable
 
 concurrency:
   group: keepalive
@@ -45,7 +45,7 @@ jobs:
           git push origin HEAD:main
           echo "keepalive: pushed"
 
-      - name: Re-enable the refresh workflow (belt and braces)
+      - name: Re-enable the refresh workflows (belt and braces)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -53,3 +53,6 @@ jobs:
           gh api -X PUT "repos/$GH_REPO/actions/workflows/refresh-yahoo.yml/enable" >/dev/null 2>&1 \
             && echo "refresh-yahoo.yml: enabled" \
             || echo "::warning::could not re-enable refresh-yahoo.yml (ignored)"
+          gh api -X PUT "repos/$GH_REPO/actions/workflows/starters-out.yml/enable" >/dev/null 2>&1 \
+            && echo "starters-out.yml: enabled" \
+            || echo "::warning::could not re-enable starters-out.yml (ignored)"
