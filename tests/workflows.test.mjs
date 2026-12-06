@@ -177,7 +177,7 @@ test("starters-out.yml: every 15 min, no overlap, 10 min timeout, builder throug
   assert.match(t, /concurrency:\n  group: starters-out\n  cancel-in-progress: false\n/);
   assert.match(t, /timeout-minutes: 10\n/);
   assert.match(t, /node-version: 24/);
-  assert.match(t, /node scripts\/build_without_splits\.mjs --out "\$RUNNER_TEMP\/without-splits\.json" 2>&1 \| node \.\.\/scripts\/redact\.mjs/);
+  assert.match(t, /node scripts\/build_without_splits\.mjs --base https:\/\/9cath2h\.pages\.dev --out "\$RUNNER_TEMP\/without-splits\.json" 2>&1 \| node \.\.\/scripts\/redact\.mjs/);
   assert.match(t, /node scripts\/kv-put-splits\.mjs --file "\$RUNNER_TEMP\/without-splits\.json"/);
   assert.match(t, /KV_NAMESPACE_ID: \$\{\{ secrets\.SNAPSHOTS_KV_NAMESPACE_ID \}\}/);
   const body = t.slice(t.indexOf("\njobs:"));
@@ -189,7 +189,7 @@ test("starters-out.yml: every 15 min, no overlap, 10 min timeout, builder throug
   assert.doesNotMatch(read("refresh-yahoo.yml"), /without_splits|without-splits|kv-put-splits/);
   // the builder step runs only when the site has it (green notice otherwise)
   const s = steps(t);
-  const build = s.find((x) => /build_without_splits\.mjs --out/.test(x));
+  const build = s.find((x) => /build_without_splits\.mjs --base https:\/\/9cath2h\.pages\.dev --out/.test(x));
   assert.match(build, /if: steps\.guard\.outputs\.ready == 'true' && steps\.has\.outputs\.ok == 'true'\n/);
   assert.match(t, /::notice::site main has no scripts\/build_without_splits\.mjs yet/);
 });
